@@ -309,7 +309,7 @@ $("code").addEventListener("keydown", e => { if (e.key === "Enter") sayCode(); }
 
 // ---- the panel's state: which page it is on, whether the drive buttons count
 let panel = null;
-const SPOTS = [[240], [120, 360], [80, 240, 400]];        // where the robot's screen reads its 1 / 2 / 3 buttons (y 250)
+const SPOTS = [[240], [120, 360], [80, 240, 400], [62, 181, 300, 419]];     // where the robot's screen reads its buttons (y 250)
 let btnKey = "", txtKey = null, wasPic = null;
 function onState(info) {
   panel = info;
@@ -331,7 +331,7 @@ function onState(info) {
   }
   const pic = !(info.btn || []).length;            // a map / a picture on the robot's screen: show the screen itself
   if (pic !== wasPic) { wasPic = pic; $("scrbox").open = pic; }
-  const btn = (info.btn || []).slice(0, 3), key = info.page + "|" + btn.join("|");
+  const btn = (info.btn || []).slice(0, 4), key = info.page + "|" + btn.join("|");
   if (key === btnKey) return;                      // (the same page: leave the buttons be, a finger may be on one)
   btnKey = key;
   const box = $("btns");
