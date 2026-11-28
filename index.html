@@ -12,6 +12,11 @@ What it sends (the screen's UART RX):
                 is held; each counts for 0.4 s on the robot, so a page that freezes or a phone that drops stops it.
   S             everything let go
   !Vb !Vc !Vm !V0   send me both pictures / the camera / the map / nothing
+  !K<code>      the code shown on the robot's Drive page - nothing else counts before it (kept in this browser)
+  !T<x>,<y>     a touch on the copy of the robot's screen (480 x 320): the same as a finger on the robot's glass
+  !M1 / !M0     send / do not send the robot's screen
+The robot's screen arrives as 'F' messages (changed rows, run-length coded: see the firmware's header) and the answer to
+the code as 'A' (1 right, 0 wrong); neither has the info JSON.
 What it gets (TX notifications): messages  A5 'A' 'P' 'X' | kind 'C' or 'M' | length u32 | info length u16 | info JSON |
 picture (JPEG for the camera, PNG for the map).  A packet that starts with the magic starts a new message.
 -->
@@ -48,6 +53,12 @@ picture (JPEG for the camera, PNG for the map).  A packet that starts with the m
   .pad .stop { background: var(--stop); border-color: var(--stop); }
   #note { margin-top: 10px; font-size: 13px; color: var(--dim); min-height: 2.7em; }
   #note.bad { color: #ff8a80; }
+  #scr { touch-action: manipulation; }
+  #codebox { display: none; gap: 8px; margin: 8px 0; align-items: center; }
+  #codebox.on { display: flex; }
+  #code { flex: 1; font: inherit; font-size: 20px; letter-spacing: 3px; padding: 8px 10px; border-radius: 10px;
+          border: 1px solid var(--accent); background: var(--panel); color: var(--text); min-width: 0; }
+  h2 { font-size: 13px; font-weight: 600; color: var(--dim); margin: 14px 0 6px; text-transform: uppercase; letter-spacing: .06em; }
 </style>
 </head>
 <body>
@@ -55,6 +66,15 @@ picture (JPEG for the camera, PNG for the map).  A packet that starts with the m
   <h1>APEX Drive</h1><span id="link">not connected</span>
   <button id="connect">Connect</button>
 </header>
+<div id="codebox">
+  <input id="code" inputmode="numeric" maxlength="12" placeholder="Code on the robot" autocomplete="off">
+  <button id="codeok">OK</button>
+</div>
+<figure id="scrfig">
+  <canvas id="scr" width="480" height="320"></canvas>
+  <figcaption><span>The robot's screen. Tap it like the real one.</span><span id="scrage">-</span></figcaption>
+</figure>
+<h2>Drive by hand</h2>
 <div class="views">
   <button data-v="b" class="sel">Camera + map</button><button data-v="c">Camera</button><button data-v="m">Map</button>
   <button data-v="0">No pictures</button>
@@ -72,31 +92,32 @@ picture (JPEG for the camera, PNG for the map).  A packet that starts with the m
   <button data-k="Q">Slide left</button><button class="stop" id="stop">STOP</button><button data-k="E">Slide right</button>
   <span></span><button data-k="B">Back</button><span></span>
 </div>
-<div id="note">On the robot's screen press DRIVE, then Connect here and pick APEX-DRIVE. The robot moves only while a
-button is held.</div>
+<div id="note">Connect and pick APEX-DRIVE. The first time it asks for the code: on the robot's screen press DRIVE
+and read it beside the QR code. The drive buttons work while the robot's screen says PHONE DRIVE, and only while held.</div>
 
 <script>
 "use strict";
 const NUS = "6e400001-b5a3-f393-e0a9-e50e24dcca9e", RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
       TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
 const $ = id => document.getElementById(id);
-let dev = null, rx = null, writing = false, mustStop = false, want = "b";
+let dev = null, rx = null, writing = false, want = "b";
 let bytes = 0, tRate = performance.now(), tCam = 0, tMap = 0;
 
 function note(text, bad) { $("note").textContent = text; $("note").classList.toggle("bad", !!bad); }
 
-// ---- writing: one GATT write at a time; a repeat that finds the link busy is skipped (the next comes in 120 ms),
-// a STOP never is.
+// ---- writing: one GATT write at a time.  A drive letter that finds the link busy is skipped (the next comes in
+// 120 ms); everything else (STOP, a touch, the code) waits its turn.
+const queue = [];
 async function send(text, must) {
   if (!rx) return;
-  if (writing) { if (must) mustStop = true; return; }
+  if (writing) { if (must && queue.length < 20) queue.push(text); return; }
   writing = true;
   try {
     const data = new TextEncoder().encode(text);
     if (rx.writeValueWithoutResponse) await rx.writeValueWithoutResponse(data); else await rx.writeValue(data);
   } catch (e) { /* the link is going away: onDisconnect says so */ }
   writing = false;
-  if (mustStop) { mustStop = false; send("S", true); }
+  if (queue.length) send(queue.shift(), true);
 }
 
 // ---- reading: the messages
@@ -114,12 +135,86 @@ function onPacket(ev) {
   let o = 0;
   for (const b of buf) { m.set(b, o); o += b.length; }
   buf = []; have = 0;
-  const n = new DataView(m.buffer, 9, 2).getUint16(0, true), total = need;
+  const total = need, kind0 = String.fromCharCode(m[4]);
   need = 0;
+  if (kind0 === "F") { screenRows(m.subarray(9, total)); return; }
+  if (kind0 === "A") { onCode(m[9] === 1); return; }
+  const n = new DataView(m.buffer, 9, 2).getUint16(0, true);
   let info = {};
   try { info = JSON.parse(new TextDecoder().decode(m.subarray(11, 11 + n))); } catch (e) { return; }
   show(String.fromCharCode(m[4]), info, m.subarray(11 + n, total));
 }
+
+// ---- the robot's own screen: rows that changed, run-length coded against a table of colours
+const SW = 480, SH = 320, pal = new Uint32Array(64);
+let sctx = null, simg = null, spix = null, tScr = 0;
+function rgb565(c) {                               // -> the canvas's 32-bit pixel (little-endian RGBA)
+  const r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+  return 0xFF000000 | ((b << 3 | b >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (r << 3 | r >> 2);
+}
+function screenRows(b) {
+  if (!sctx) {
+    sctx = $("scr").getContext("2d"); simg = sctx.createImageData(SW, SH); spix = new Uint32Array(simg.data.buffer);
+    spix.fill(0xFF000000);
+  }
+  if (b.length < 5) return;
+  if (b[0] & 1) spix.fill(0xFF181410);
+  const rowsLen = b[1] | b[2] << 8, end = 3 + rowsLen;
+  if (end + 2 > b.length) return;
+  const np = b[end], base = b[end + 1];              // the new colours come first: the rows use them
+  for (let k = 0; k < np && base + k < 63 && end + 3 + 2 * k < b.length; k++)
+    pal[base + k] = rgb565(b[end + 2 + 2 * k] | b[end + 3 + 2 * k] << 8);
+  let o = 3;
+  while (o + 4 <= end) {
+    const y = b[o] | b[o + 1] << 8, len = b[o + 2] | b[o + 3] << 8, stop = Math.min(o + 4 + len, end);
+    o += 4;
+    if (y >= SH) return;
+    let x = y * SW;
+    const xEnd = x + SW;
+    while (o < stop && x < xEnd) {
+      const t = b[o++];
+      let c, run;
+      if (t === 0xFF) { c = rgb565(b[o] | b[o + 1] << 8); run = b[o + 2]; o += 3; }
+      else if (t >> 6 === 3) { c = pal[t & 63]; run = b[o++] + 4; }
+      else { c = pal[t & 63]; run = (t >> 6) + 1; }
+      spix.fill(c, x, Math.min(x + run, xEnd));
+      x += run;
+    }
+    o = stop;
+  }
+  sctx.putImageData(simg, 0, 0);
+  tScr = performance.now();
+}
+$("scr").addEventListener("pointerdown", e => {
+  const r = e.target.getBoundingClientRect();
+  const x = Math.max(0, Math.min(SW - 1, Math.round((e.clientX - r.left) * SW / r.width)));
+  const y = Math.max(0, Math.min(SH - 1, Math.round((e.clientY - r.top) * SH / r.height)));
+  send("!T" + x + "," + y + "\n", true);
+});
+
+// ---- the code
+let authed = false;
+function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
+function sayCode() {
+  const c = ($("code").value || store("apexCode") || "").replace(/\D/g, "");
+  if (!c) { $("codebox").classList.add("on"); note("Type the code shown on the robot's screen (press DRIVE there), then OK."); return; }
+  $("code").value = c;
+  send("!K" + c + "\n", true);
+}
+function onCode(ok) {
+  authed = ok;
+  $("codebox").classList.toggle("on", !ok);
+  if (ok) {
+    store("apexCode", $("code").value);
+    note("Connected. The robot's screen is above: tap it. Drive buttons work while it says PHONE DRIVE.");
+    send("!M1", true); send("!V" + want, true);
+  } else {
+    store("apexCode", "");
+    $("code").value = "";
+    note("Wrong code. Read it on the robot's screen (press DRIVE there) and type it again.", true);
+  }
+}
+$("codeok").addEventListener("click", sayCode);
 
 async function show(kind, info, blob) {
   let img;
@@ -181,8 +276,9 @@ async function connect() {
     await tx.startNotifications();
     $("connect").textContent = "Disconnect"; $("connect").classList.add("on");
     $("link").textContent = "connected";
-    note("Connected. HOLD a button to move; let go to stop. Touching the robot's own screen ends phone drive.");
-    await send("!V" + want);
+    note("Connected: sending the code...");
+    sayCode();
+    setTimeout(() => { if (rx && !authed && !tScr) { $("codebox").classList.add("on"); } }, 2500);
   } catch (e) {
     onDisconnect();
     note("Not connected: " + (e && e.message ? e.message : e), true);
@@ -190,7 +286,7 @@ async function connect() {
 }
 
 function onDisconnect() {
-  rx = null; need = 0; buf = []; have = 0;
+  rx = null; need = 0; buf = []; have = 0; authed = false; queue.length = 0; writing = false;
   for (const b of document.querySelectorAll(".pad button.held")) release(b);
   $("connect").textContent = "Connect"; $("connect").classList.remove("on");
   $("link").textContent = "not connected";
@@ -238,7 +334,7 @@ for (const b of document.querySelectorAll(".views button")) {
 // ---- how fresh the pictures are, how fast the link is
 setInterval(() => {
   const now = performance.now(), age = t => t ? ((now - t) / 1000).toFixed(1) + " s ago" : "-";
-  $("camage").textContent = age(tCam); $("mapage").textContent = age(tMap);
+  $("camage").textContent = age(tCam); $("mapage").textContent = age(tMap); $("scrage").textContent = age(tScr);
   if (rx) $("link").textContent = "connected, " + (bytes / ((now - tRate) / 1000) / 1000).toFixed(1) + " kB/s";
   bytes = 0; tRate = now;
 }, 1000);
