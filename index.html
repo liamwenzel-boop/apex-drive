@@ -19,6 +19,9 @@ The robot's screen arrives as 'F' messages (changed rows, run-length coded: see 
 the code as 'A' (1 right, 0 wrong); neither has the info JSON.
 What it gets (TX notifications): messages  A5 'A' 'P' 'X' | kind 'C' or 'M' | length u32 | info length u16 | info JSON |
 picture (JPEG for the camera, PNG for the map).  A packet that starts with the magic starts a new message.
+Kind 'I' has no picture: its JSON is the panel's state {drive, page, arm, stop}, sent on every page of the panel when it
+changes and every 3 s.  The camera and the map come on EVERY page too (2026-11-27), not only while driving: the phone
+and the robot's screen are one control - either can press, both show the same.
 -->
 <html lang="en">
 <head>
@@ -59,6 +62,8 @@ picture (JPEG for the camera, PNG for the map).  A packet that starts with the m
   #codehelp { flex-basis: 100%; color: #ffb14a; font-size: 14px; }
   #code { flex: 1; font: inherit; font-size: 20px; letter-spacing: 3px; padding: 8px 10px; border-radius: 10px;
           border: 1px solid var(--accent); background: var(--panel); color: var(--text); min-width: 0; }
+  #drv { color: var(--accent); text-transform: none; letter-spacing: 0; font-weight: 400; }
+  .pad.idle button[data-k] { opacity: .45; }
   h2 { font-size: 13px; font-weight: 600; color: var(--dim); margin: 14px 0 6px; text-transform: uppercase; letter-spacing: .06em; }
 </style>
 </head>
@@ -77,7 +82,7 @@ picture (JPEG for the camera, PNG for the map).  A packet that starts with the m
   <canvas id="scr" width="480" height="320"></canvas>
   <figcaption><span>The robot's screen. Tap it like the real one.</span><span id="scrage">-</span></figcaption>
 </figure>
-<h2>Drive by hand</h2>
+<h2>What the robot sees</h2>
 <div class="views">
   <button data-v="b" class="sel">Camera + map</button><button data-v="c">Camera</button><button data-v="m">Map</button>
   <button data-v="0">No pictures</button>
@@ -90,14 +95,16 @@ picture (JPEG for the camera, PNG for the map).  A packet that starts with the m
   <canvas id="map" width="200" height="200"></canvas>
   <figcaption><span>Map. Orange = robot's FRONT. Purple = seen right now</span><span id="mapage">-</span></figcaption>
 </figure>
-<div class="pad">
+<h2>Drive by hand <span id="drv"></span></h2>
+<div class="pad" id="pad">
   <button data-k="L">Turn left</button><button data-k="F">Forward</button><button data-k="R">Turn right</button>
   <button data-k="Q">Slide left</button><button class="stop" id="stop">STOP</button><button data-k="E">Slide right</button>
   <span></span><button data-k="B">Back</button><span></span>
 </div>
 <div id="diag" style="font-size:12px;color:var(--dim);margin-top:8px"></div>
 <div id="note">Connect and pick APEX-DRIVE. The first time it asks for the code: on the robot's screen press DRIVE
-and read it beside the QR code. The drive buttons work while the robot's screen says PHONE DRIVE, and only while held.</div>
+and read it beside the QR code. The screen above is the robot's own: press it here or on the robot, both stay the same.
+The drive buttons work while it says PHONE DRIVE, and only while held.</div>
 
 <script>
 "use strict";
@@ -216,7 +223,7 @@ function onCode(ok) {
   $("codebox").classList.toggle("on", !ok);
   if (ok) {
     store("apexCode", $("code").value);
-    note("Connected. The robot's screen is above: tap it. Drive buttons work while it says PHONE DRIVE.");
+    note("Connected. The robot's screen is above: tap it here or on the robot. To drive, press DRIVE on it first.");
     send("!M1", true); send("!V" + want, true);
   } else {
     store("apexCode", "");
@@ -231,7 +238,19 @@ $("code").addEventListener("keydown", e => { if (e.key === "Enter") sayCode(); }
   if (h.length >= 4) { store("apexCode", h); try { history.replaceState(null, "", location.pathname); } catch (e) {} }
 }
 
+// ---- the panel's state: which page it is on, whether the drive buttons count
+let panel = null;
+function onState(info) {
+  panel = info;
+  const on = !!info.drive && !info.stop;
+  $("pad").classList.toggle("idle", !on);
+  $("drv").textContent = info.stop ? "- STOP is set on the robot" : on ? "- ready: hold a button"
+    : "- press DRIVE on the screen above first";
+  if (!on) for (const b of [...timers.keys()]) release(b);
+}
+
 async function show(kind, info, blob) {
+  if (kind === "I") { onState(info); return; }
   let img;
   try { img = await createImageBitmap(new Blob([blob], { type: kind === "C" ? "image/jpeg" : "image/png" })); }
   catch (e) { return; }
@@ -301,17 +320,23 @@ async function connect() {
 }
 
 function onDisconnect() {
-  rx = null; need = 0; buf = []; have = 0; authed = false; queue.length = 0; writing = false;
+  rx = null; need = 0; buf = []; have = 0; authed = false; queue.length = 0; writing = false; panel = null;
+  $("pad").classList.remove("idle"); $("drv").textContent = "";
   for (const b of document.querySelectorAll(".pad button.held")) release(b);
   $("connect").textContent = "Connect"; $("connect").classList.remove("on");
   $("link").textContent = "not connected";
-  note("Disconnected. The robot has stopped. Is the DRIVE page still open on its screen?");
+  note("Disconnected. If the robot was being driven from here, it has stopped. Press Connect to come back.");
 }
 
 // ---- the buttons: a letter every 120 ms while held
 const timers = new Map();
 function press(b) {
   if (!rx || timers.has(b)) return;
+  if (panel && !panel.drive) {                     // (still sent once: the robot logs it, and ignores it)
+    note("The drive buttons work on the robot's DRIVE page. Press DRIVE on the screen above first (it is on the Ready page).", true);
+    send(b.dataset.k);
+    return;
+  }
   b.classList.add("held");
   const k = b.dataset.k;
   send(k);
