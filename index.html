@@ -1,0 +1,247 @@
+<!doctype html>
+<!--
+APEX DRIVE: the phone's page for driving the robot by hand over Bluetooth, with the arm camera's picture (distances on
+it) and the SLAM map.  No Wi-Fi: the phone talks to the robot's screen (ESP32-S3, "APEX-DRIVE", Nordic UART service),
+which passes buttons to the Orin and pictures back (firmware/status_screen_jc3248 v5, tools/orin/phone_view.py).
+
+It needs a browser with Web Bluetooth, on a page served over https (or opened from a file on a computer):
+  Android: Chrome.     iPhone / iPad: the free "Bluefy" browser app (Safari has no Web Bluetooth).     Mac / PC: Chrome.
+
+What it sends (the screen's UART RX):
+  F B L R Q E   forward, back, turn left, turn right, slide left, slide right - REPEATED every 120 ms while the button
+                is held; each counts for 0.4 s on the robot, so a page that freezes or a phone that drops stops it.
+  S             everything let go
+  !Vb !Vc !Vm !V0   send me both pictures / the camera / the map / nothing
+What it gets (TX notifications): messages  A5 'A' 'P' 'X' | kind 'C' or 'M' | length u32 | info length u16 | info JSON |
+picture (JPEG for the camera, PNG for the map).  A packet that starts with the magic starts a new message.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>APEX Drive</title>
+<style>
+  :root { --bg: #14171a; --panel: #1f2428; --line: #333a40; --text: #e8eaec; --dim: #98a2ab; --go: #2e7d32;
+          --stop: #c62828; --accent: #ff8c00; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.35 -apple-system, system-ui, sans-serif;
+               overscroll-behavior: none; }
+  body { padding: 10px 12px 24px; max-width: 560px; margin: 0 auto; -webkit-user-select: none; user-select: none; }
+  header { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  h1 { font-size: 17px; margin: 0; flex: 1; }
+  #link { font-size: 13px; color: var(--dim); }
+  button { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+           padding: 10px 14px; touch-action: none; }
+  #connect { background: var(--go); border-color: var(--go); font-weight: 600; }
+  #connect.on { background: var(--panel); border-color: var(--line); font-weight: 400; }
+  .views { display: flex; gap: 6px; margin: 8px 0; }
+  .views button { flex: 1; padding: 7px 4px; font-size: 13px; }
+  .views button.sel { border-color: var(--accent); color: var(--accent); }
+  figure { margin: 0 0 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  figure.off { display: none; }
+  figcaption { display: flex; justify-content: space-between; padding: 5px 9px; font-size: 12px; color: var(--dim); }
+  canvas { display: block; width: 100%; background: #0b0d0f; }
+  #map { image-rendering: pixelated; max-height: 46vh; object-fit: contain; }
+  .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+  .pad button { height: 68px; font-size: 15px; font-weight: 600; }
+  .pad button.held { background: var(--accent); border-color: var(--accent); color: #000; }
+  .pad .stop { background: var(--stop); border-color: var(--stop); }
+  #note { margin-top: 10px; font-size: 13px; color: var(--dim); min-height: 2.7em; }
+  #note.bad { color: #ff8a80; }
+</style>
+</head>
+<body>
+<header>
+  <h1>APEX Drive</h1><span id="link">not connected</span>
+  <button id="connect">Connect</button>
+</header>
+<div class="views">
+  <button data-v="b" class="sel">Camera + map</button><button data-v="c">Camera</button><button data-v="m">Map</button>
+  <button data-v="0">No pictures</button>
+</div>
+<figure id="camfig">
+  <canvas id="cam" width="320" height="180"></canvas>
+  <figcaption><span>Arm camera, distances in metres</span><span id="camage">-</span></figcaption>
+</figure>
+<figure id="mapfig">
+  <canvas id="map" width="200" height="200"></canvas>
+  <figcaption><span>Map. Orange point = the robot's FRONT</span><span id="mapage">-</span></figcaption>
+</figure>
+<div class="pad">
+  <button data-k="L">Turn left</button><button data-k="F">Forward</button><button data-k="R">Turn right</button>
+  <button data-k="Q">Slide left</button><button class="stop" id="stop">STOP</button><button data-k="E">Slide right</button>
+  <span></span><button data-k="B">Back</button><span></span>
+</div>
+<div id="note">On the robot's screen press DRIVE, then Connect here and pick APEX-DRIVE. The robot moves only while a
+button is held.</div>
+
+<script>
+"use strict";
+const NUS = "6e400001-b5a3-f393-e0a9-e50e24dcca9e", RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
+      TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+const $ = id => document.getElementById(id);
+let dev = null, rx = null, writing = false, mustStop = false, want = "b";
+let bytes = 0, tRate = performance.now(), tCam = 0, tMap = 0;
+
+function note(text, bad) { $("note").textContent = text; $("note").classList.toggle("bad", !!bad); }
+
+// ---- writing: one GATT write at a time; a repeat that finds the link busy is skipped (the next comes in 120 ms),
+// a STOP never is.
+async function send(text, must) {
+  if (!rx) return;
+  if (writing) { if (must) mustStop = true; return; }
+  writing = true;
+  try {
+    const data = new TextEncoder().encode(text);
+    if (rx.writeValueWithoutResponse) await rx.writeValueWithoutResponse(data); else await rx.writeValue(data);
+  } catch (e) { /* the link is going away: onDisconnect says so */ }
+  writing = false;
+  if (mustStop) { mustStop = false; send("S", true); }
+}
+
+// ---- reading: the messages
+let buf = [], have = 0, need = 0;
+function onPacket(ev) {
+  const p = new Uint8Array(ev.target.value.buffer, ev.target.value.byteOffset, ev.target.value.byteLength);
+  bytes += p.length;
+  if (p.length >= 9 && p[0] === 0xA5 && p[1] === 0x41 && p[2] === 0x50 && p[3] === 0x58) {
+    need = 9 + new DataView(p.buffer, p.byteOffset + 5, 4).getUint32(0, true);
+    buf = []; have = 0;
+  } else if (!need) return;
+  buf.push(p.slice()); have += p.length;
+  if (have < need) return;
+  const m = new Uint8Array(have);
+  let o = 0;
+  for (const b of buf) { m.set(b, o); o += b.length; }
+  buf = []; have = 0;
+  const n = new DataView(m.buffer, 9, 2).getUint16(0, true), total = need;
+  need = 0;
+  let info = {};
+  try { info = JSON.parse(new TextDecoder().decode(m.subarray(11, 11 + n))); } catch (e) { return; }
+  show(String.fromCharCode(m[4]), info, m.subarray(11 + n, total));
+}
+
+async function show(kind, info, blob) {
+  let img;
+  try { img = await createImageBitmap(new Blob([blob], { type: kind === "C" ? "image/jpeg" : "image/png" })); }
+  catch (e) { return; }
+  if (kind === "C") {
+    const c = $("cam"), g = c.getContext("2d");
+    const W = 640, H = Math.round(W * img.height / img.width);
+    c.width = W; c.height = H;
+    g.drawImage(img, 0, 0, W, H);
+    g.textAlign = "center"; g.textBaseline = "middle"; g.lineJoin = "round";
+    for (const [u, v, d] of info.d || []) {
+      const mid = Math.abs(u - 0.5) < 0.01 && Math.abs(v - 0.5) < 0.01, x = u * W, y = v * H;
+      const text = d === null ? "-" : d.toFixed(2);
+      g.font = (mid ? "bold 40px" : "bold 24px") + " -apple-system, system-ui, sans-serif";
+      if (mid) {                                   // a cross where the middle distance is read
+        g.strokeStyle = "#ff8c00"; g.lineWidth = 2;
+        g.beginPath(); g.moveTo(x - 60, y); g.lineTo(x - 46, y); g.moveTo(x + 46, y); g.lineTo(x + 60, y);
+        g.moveTo(x, y - 34); g.lineTo(x, y - 24); g.moveTo(x, y + 24); g.lineTo(x, y + 34); g.stroke();
+      }
+      g.lineWidth = 5; g.strokeStyle = "rgba(0,0,0,.85)"; g.strokeText(text, x, y);
+      g.fillStyle = mid ? "#ffb14a" : "#ffffff"; g.fillText(text, x, y);
+    }
+    if (info.k === "depth") {
+      g.font = "bold 18px sans-serif"; g.textAlign = "left"; g.fillStyle = "#fff";
+      g.fillText("depth only (no colour picture): red near, blue far", 10, H - 14);
+    }
+    tCam = performance.now();
+  } else if (kind === "M") {
+    const c = $("map"), g = c.getContext("2d"), s = Math.max(1, Math.floor(640 / Math.max(img.width, img.height)));
+    c.width = img.width * s; c.height = img.height * s;
+    g.imageSmoothingEnabled = false;
+    g.drawImage(img, 0, 0, c.width, c.height);
+    if (info.res) {                                // a one-metre bar
+      const len = s / info.res;
+      g.fillStyle = "#ff8c00"; g.fillRect(10, c.height - 14, len, 4);
+      g.font = "bold 14px sans-serif"; g.textBaseline = "bottom"; g.fillText("1 m", 10, c.height - 16);
+    }
+    tMap = performance.now();
+  }
+}
+
+// ---- the link
+async function connect() {
+  if (dev && dev.gatt.connected) { await send("S", true); dev.gatt.disconnect(); return; }
+  if (!navigator.bluetooth) {
+    note("This browser has no Bluetooth. iPhone: open this page in the free Bluefy app. Android / computer: Chrome.", true);
+    return;
+  }
+  try {
+    note("Pick APEX-DRIVE in the list. (Not there? Press DRIVE on the robot's screen first.)");
+    dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: "APEX" }], optionalServices: [NUS] });
+    dev.addEventListener("gattserverdisconnected", onDisconnect);
+    $("link").textContent = "connecting...";
+    const srv = await dev.gatt.connect(), svc = await srv.getPrimaryService(NUS);
+    const tx = await svc.getCharacteristic(TX);
+    rx = await svc.getCharacteristic(RX);
+    tx.addEventListener("characteristicvaluechanged", onPacket);
+    await tx.startNotifications();
+    $("connect").textContent = "Disconnect"; $("connect").classList.add("on");
+    $("link").textContent = "connected";
+    note("Connected. HOLD a button to move; let go to stop. Touching the robot's own screen ends phone drive.");
+    await send("!V" + want);
+  } catch (e) {
+    onDisconnect();
+    note("Not connected: " + (e && e.message ? e.message : e), true);
+  }
+}
+
+function onDisconnect() {
+  rx = null; need = 0; buf = []; have = 0;
+  for (const b of document.querySelectorAll(".pad button.held")) release(b);
+  $("connect").textContent = "Connect"; $("connect").classList.remove("on");
+  $("link").textContent = "not connected";
+  note("Disconnected. The robot has stopped. Is the DRIVE page still open on its screen?");
+}
+
+// ---- the buttons: a letter every 120 ms while held
+const timers = new Map();
+function press(b) {
+  if (!rx || timers.has(b)) return;
+  b.classList.add("held");
+  const k = b.dataset.k;
+  send(k);
+  timers.set(b, setInterval(() => send(k), 120));
+}
+function release(b) {
+  if (!timers.has(b)) return;
+  clearInterval(timers.get(b)); timers.delete(b);
+  b.classList.remove("held");
+  if (!timers.size) send("S", true);
+}
+function releaseAll() { for (const b of [...timers.keys()]) release(b); send("S", true); }
+
+for (const b of document.querySelectorAll(".pad button[data-k]")) {
+  b.addEventListener("pointerdown", e => { e.preventDefault(); b.setPointerCapture(e.pointerId); press(b); });
+  for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) b.addEventListener(ev, () => release(b));
+  b.addEventListener("contextmenu", e => e.preventDefault());
+}
+$("stop").addEventListener("pointerdown", e => { e.preventDefault(); releaseAll(); });
+document.addEventListener("visibilitychange", () => { if (document.hidden) releaseAll(); });
+window.addEventListener("blur", releaseAll);
+window.addEventListener("pagehide", releaseAll);
+$("connect").addEventListener("click", connect);
+
+for (const b of document.querySelectorAll(".views button")) {
+  b.addEventListener("click", () => {
+    want = b.dataset.v;
+    for (const o of document.querySelectorAll(".views button")) o.classList.toggle("sel", o === b);
+    $("camfig").classList.toggle("off", want === "m" || want === "0");
+    $("mapfig").classList.toggle("off", want === "c" || want === "0");
+    send("!V" + want);
+  });
+}
+
+// ---- how fresh the pictures are, how fast the link is
+setInterval(() => {
+  const now = performance.now(), age = t => t ? ((now - t) / 1000).toFixed(1) + " s ago" : "-";
+  $("camage").textContent = age(tCam); $("mapage").textContent = age(tMap);
+  if (rx) $("link").textContent = "connected, " + (bytes / ((now - tRate) / 1000) / 1000).toFixed(1) + " kB/s";
+  bytes = 0; tRate = now;
+}, 1000);
+</script>
+</body>
+</html>
