@@ -19,9 +19,11 @@ The robot's screen arrives as 'F' messages (changed rows, run-length coded: see 
 the code as 'A' (1 right, 0 wrong); neither has the info JSON.
 What it gets (TX notifications): messages  A5 'A' 'P' 'X' | kind 'C' or 'M' | length u32 | info length u16 | info JSON |
 picture (JPEG for the camera, PNG for the map).  A packet that starts with the magic starts a new message.
-Kind 'I' has no picture: its JSON is the panel's state {drive, page, arm, stop}, sent on every page of the panel when it
+Kind 'I' has no picture: its JSON is the panel's state {drive, page, arm, stop, why, btn}, sent on every page of the panel when it
 changes and every 3 s.  The camera and the map come on EVERY page too (2026-11-27), not only while driving: the phone
-and the robot's screen are one control - either can press, both show the same.
+and the robot's screen are one control - either can press, both show the same.  btn = the buttons of the page the
+robot's screen is on now ('+' green, '-' red, '!' orange, '~' not available): shown here as real buttons under the copy
+of the screen; pressing one touches the same spot on the robot's screen (!T), so there is still only one set of buttons.
 -->
 <html lang="en">
 <head>
@@ -62,6 +64,13 @@ and the robot's screen are one control - either can press, both show the same.
   #codehelp { flex-basis: 100%; color: #ffb14a; font-size: 14px; }
   #code { flex: 1; font: inherit; font-size: 20px; letter-spacing: 3px; padding: 8px 10px; border-radius: 10px;
           border: 1px solid var(--accent); background: var(--panel); color: var(--text); min-width: 0; }
+  #btns { display: flex; gap: 8px; margin: 0 0 8px; }
+  #btns button { flex: 1; min-height: 58px; font-size: 17px; font-weight: 600; touch-action: manipulation; }
+  #btns button.go { background: var(--go); border-color: var(--go); }
+  #btns button.no { background: var(--stop); border-color: var(--stop); }
+  #btns button.warn { background: #e65100; border-color: #e65100; }
+  #btns button.off { opacity: .45; }
+  #pagename { font-size: 13px; color: var(--dim); margin: 0 0 6px; min-height: 1.2em; }
   #drv { color: var(--accent); text-transform: none; letter-spacing: 0; font-weight: 400; }
   .pad.idle button[data-k] { opacity: .45; }
   h2 { font-size: 13px; font-weight: 600; color: var(--dim); margin: 14px 0 6px; text-transform: uppercase; letter-spacing: .06em; }
@@ -82,6 +91,8 @@ and the robot's screen are one control - either can press, both show the same.
   <canvas id="scr" width="480" height="320"></canvas>
   <figcaption><span>The robot's screen. Tap it like the real one.</span><span id="scrage">-</span></figcaption>
 </figure>
+<div id="pagename"></div>
+<div id="btns"></div>
 <h2>What the robot sees</h2>
 <div class="views">
   <button data-v="b" class="sel">Camera + map</button><button data-v="c">Camera</button><button data-v="m">Map</button>
@@ -223,7 +234,7 @@ function onCode(ok) {
   $("codebox").classList.toggle("on", !ok);
   if (ok) {
     store("apexCode", $("code").value);
-    note("Connected. The robot's screen is above: tap it here or on the robot. To drive, press DRIVE on it first.");
+    note("Connected. The robot's screen is above, its buttons under it: press them here or on the robot. To drive, press DRIVE first.");
     send("!M1", true); send("!V" + want, true);
   } else {
     store("apexCode", "");
@@ -240,12 +251,27 @@ $("code").addEventListener("keydown", e => { if (e.key === "Enter") sayCode(); }
 
 // ---- the panel's state: which page it is on, whether the drive buttons count
 let panel = null;
+const SPOTS = [[240], [120, 360], [80, 240, 400]];        // where the robot's screen reads its 1 / 2 / 3 buttons (y 250)
+let btnKey = "";
 function onState(info) {
   panel = info;
   const on = !!info.drive && !info.stop;
   $("pad").classList.toggle("idle", !on);
   $("drv").textContent = info.stop ? "- STOP is set on the robot" : on ? "- ready: hold a button"
-    : "- press DRIVE on the screen above first";
+    : info.page === "Phone drive" && info.why ? "- locked: " + info.why : "- press DRIVE first";
+  $("pagename").textContent = info.page ? "The robot's screen: " + info.page : "";
+  const btn = (info.btn || []).slice(0, 3), key = info.page + "|" + btn.join("|");
+  if (key === btnKey) return;                      // (the same page: leave the buttons be, a finger may be on one)
+  btnKey = key;
+  const box = $("btns");
+  box.textContent = "";
+  btn.forEach((label, i) => {
+    const b = document.createElement("button"), mark = "+-!~".includes(label[0]) ? label[0] : "";
+    b.textContent = mark ? label.slice(1) : label;
+    if (mark) b.className = { "+": "go", "-": "no", "!": "warn", "~": "off" }[mark];
+    b.addEventListener("click", () => send("!T" + SPOTS[btn.length - 1][i] + ",250\n", true));
+    box.appendChild(b);
+  });
   if (!on) for (const b of [...timers.keys()]) release(b);
 }
 
@@ -321,6 +347,7 @@ async function connect() {
 
 function onDisconnect() {
   rx = null; need = 0; buf = []; have = 0; authed = false; queue.length = 0; writing = false; panel = null;
+  btnKey = ""; $("btns").textContent = ""; $("pagename").textContent = "";
   $("pad").classList.remove("idle"); $("drv").textContent = "";
   for (const b of document.querySelectorAll(".pad button.held")) release(b);
   $("connect").textContent = "Connect"; $("connect").classList.remove("on");
@@ -333,7 +360,8 @@ const timers = new Map();
 function press(b) {
   if (!rx || timers.has(b)) return;
   if (panel && !panel.drive) {                     // (still sent once: the robot logs it, and ignores it)
-    note("The drive buttons work on the robot's DRIVE page. Press DRIVE on the screen above first (it is on the Ready page).", true);
+    note(panel.page === "Phone drive" ? "The drive buttons are locked: " + (panel.why || "see the robot's screen.")
+         : "The drive buttons work on the robot's DRIVE page: press DRIVE first (it is on the Ready page).", true);
     send(b.dataset.k);
     return;
   }
