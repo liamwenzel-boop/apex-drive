@@ -95,6 +95,7 @@ picture (JPEG for the camera, PNG for the map).  A packet that starts with the m
   <button data-k="Q">Slide left</button><button class="stop" id="stop">STOP</button><button data-k="E">Slide right</button>
   <span></span><button data-k="B">Back</button><span></span>
 </div>
+<div id="diag" style="font-size:12px;color:var(--dim);margin-top:8px"></div>
 <div id="note">Connect and pick APEX-DRIVE. The first time it asks for the code: on the robot's screen press DRIVE
 and read it beside the QR code. The drive buttons work while the robot's screen says PHONE DRIVE, and only while held.</div>
 
@@ -111,14 +112,20 @@ function note(text, bad) { $("note").textContent = text; $("note").classList.tog
 // ---- writing: one GATT write at a time.  A drive letter that finds the link busy is skipped (the next comes in
 // 120 ms); everything else (STOP, a touch, the code) waits its turn.
 const queue = [];
+let wOk = 0, wBad = 0, wWhy = "";
 async function send(text, must) {
   if (!rx) return;
   if (writing) { if (must && queue.length < 20) queue.push(text); return; }
   writing = true;
-  try {
-    const data = new TextEncoder().encode(text);
-    if (rx.writeValueWithoutResponse) await rx.writeValueWithoutResponse(data); else await rx.writeValue(data);
-  } catch (e) { /* the link is going away: onDisconnect says so */ }
+  try {                                            // WITH response: the robot's own "got it", not the phone's guess;
+    const data = new TextEncoder().encode(text);   // and never wait for it longer than 0.4 s
+    const op = rx.writeValueWithResponse ? rx.writeValueWithResponse(data) : rx.writeValue(data);
+    await Promise.race([op, new Promise((_, no) => setTimeout(() => no(new Error("no answer in 0.4 s")), 400))]);
+    wOk++;
+  } catch (e) {
+    wBad++; wWhy = String(e && e.message ? e.message : e).slice(0, 60);
+    if (must && queue.length < 20) queue.unshift(text);         // it still has to get there
+  }
   writing = false;
   if (queue.length) send(queue.shift(), true);
 }
@@ -335,7 +342,7 @@ for (const b of document.querySelectorAll(".views button")) {
     for (const o of document.querySelectorAll(".views button")) o.classList.toggle("sel", o === b);
     $("camfig").classList.toggle("off", want === "m" || want === "0");
     $("mapfig").classList.toggle("off", want === "c" || want === "0");
-    send("!V" + want);
+    send("!V" + want, true);
   });
 }
 
@@ -344,6 +351,7 @@ setInterval(() => {
   const now = performance.now(), age = t => t ? ((now - t) / 1000).toFixed(1) + " s ago" : "-";
   $("camage").textContent = age(tCam); $("mapage").textContent = age(tMap); $("scrage").textContent = age(tScr);
   if (rx) $("link").textContent = "connected, " + (bytes / ((now - tRate) / 1000) / 1000).toFixed(1) + " kB/s";
+  $("diag").textContent = "sent " + wOk + ", failed " + wBad + (wBad ? " (" + wWhy + ")" : "");
   bytes = 0; tRate = now;
 }, 1000);
 </script>
