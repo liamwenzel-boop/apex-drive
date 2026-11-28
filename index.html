@@ -54,8 +54,9 @@ picture (JPEG for the camera, PNG for the map).  A packet that starts with the m
   #note { margin-top: 10px; font-size: 13px; color: var(--dim); min-height: 2.7em; }
   #note.bad { color: #ff8a80; }
   #scr { touch-action: manipulation; }
-  #codebox { display: none; gap: 8px; margin: 8px 0; align-items: center; }
+  #codebox { display: none; gap: 8px; margin: 8px 0; align-items: center; flex-wrap: wrap; }
   #codebox.on { display: flex; }
+  #codehelp { flex-basis: 100%; color: #ffb14a; font-size: 14px; }
   #code { flex: 1; font: inherit; font-size: 20px; letter-spacing: 3px; padding: 8px 10px; border-radius: 10px;
           border: 1px solid var(--accent); background: var(--panel); color: var(--text); min-width: 0; }
   h2 { font-size: 13px; font-weight: 600; color: var(--dim); margin: 14px 0 6px; text-transform: uppercase; letter-spacing: .06em; }
@@ -67,6 +68,8 @@ picture (JPEG for the camera, PNG for the map).  A packet that starts with the m
   <button id="connect">Connect</button>
 </header>
 <div id="codebox">
+  <div id="codehelp">Type the 6-digit code shown beside the QR code on the robot's screen (press DRIVE there), then OK.
+  Scanning that QR code fills it in for you.</div>
   <input id="code" inputmode="numeric" maxlength="12" placeholder="Code on the robot" autocomplete="off">
   <button id="codeok">OK</button>
 </div>
@@ -215,6 +218,11 @@ function onCode(ok) {
   }
 }
 $("codeok").addEventListener("click", sayCode);
+$("code").addEventListener("keydown", e => { if (e.key === "Enter") sayCode(); });
+{                                                  // the robot's QR code carries the code after '#'
+  const h = (location.hash || "").replace(/\D/g, "");
+  if (h.length >= 4) { store("apexCode", h); try { history.replaceState(null, "", location.pathname); } catch (e) {} }
+}
 
 async function show(kind, info, blob) {
   let img;
