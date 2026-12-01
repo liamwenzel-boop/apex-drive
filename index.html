@@ -316,7 +316,7 @@ function onState(info) {
   const on = !!info.drive && !info.stop;
   $("pad").classList.toggle("idle", !on);
   $("drv").textContent = info.stop ? "- STOP is set on the robot" : on ? "- ready: hold a button"
-    : info.page === "Phone drive" && info.why ? "- locked: " + info.why : "- press DRIVE first";
+    : info.page === "Drive" && info.why ? "- locked: " + info.why : "- press DRIVE first";
   $("ptitle").textContent = info.page || "";
   const col = /^[0-9A-Fa-f]{6}$/.test(info.col || "") ? "#" + info.col : "#3a4450";
   $("page").style.setProperty("--state", col);
@@ -432,7 +432,7 @@ const timers = new Map();
 function press(b) {
   if (!rx || timers.has(b)) return;
   if (panel && !panel.drive) {                     // (still sent once: the robot logs it, and ignores it)
-    note(panel.page === "Phone drive" ? "The drive buttons are locked: " + (panel.why || "see the robot's screen.")
+    note(panel.page === "Drive" ? "The drive buttons are locked: " + (panel.why || "see the robot's screen.")
          : "The drive buttons work on the robot's DRIVE page: press DRIVE first (it is on the Ready page).", true);
     send(b.dataset.k);
     return;
